@@ -5,12 +5,13 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import { after, beforeEach, test } from 'node:test';
 
 const data = fs.mkdtempSync(path.join(os.tmpdir(), 'td-idem-data-'));
 process.env.TASKDESK_DATA = data;
 const { mobileHandler, mobileToken } = await import('./mobile.ts');
-const { idempotent, resetIdempotency, validKey, keepable, keptBytes, KEEP_MS, MAX_BYTES } = await import('./idempotency.ts');
+const { idempotent, resetIdempotency, tapBody, validKey, keepable, keptBytes, KEEP_MS, MAX_BYTES } = await import('./idempotency.ts');
 after(() => fs.rmSync(data, { recursive: true, force: true }));
 beforeEach(() => resetIdempotency());
 
@@ -204,4 +205,271 @@ test('the kept answers stay under MAX_BYTES', async () => {
     await idempotent('', req, r, () => { r.end(big); });
   }
   assert.ok(keptBytes() <= MAX_BYTES, String(keptBytes()));
+});
+
+/** Sends raw HTTP bytes with `connection: close`, optionally flushing `rest` cleanly after response headers arrive. */
+async function rawSend(port: number, first: string, rest?: string): Promise<string> {
+  const sock = net.connect(port, '127.0.0.1');
+  await new Promise<void>((res, rej) => (sock.once('connect', res), sock.once('error', rej)));
+  let buf = '';
+  let flushed = false;
+  try {
+    return await new Promise<string>((res, rej) => {
+      sock.on('error', (err: NodeJS.ErrnoException) => {
+        if (flushed && buf.includes('\r\n\r\n') && (err.code === 'ECONNRESET' || err.code === 'EPIPE')) return res(buf);
+        rej(err);
+      });
+      sock.on('data', (c) => {
+        buf += c.toString('utf8');
+        if (rest !== undefined && !flushed && buf.includes('\r\n\r\n')) {
+          flushed = true;
+          if (!sock.destroyed && !sock.writableEnded) sock.end(rest);
+        }
+      });
+      sock.once('end', () => res(buf));
+      if (rest === undefined) sock.end(first);
+      else sock.write(first);
+    });
+  } finally {
+    sock.destroy();
+  }
+}
+
+/** Reads from `sock` until HTTP response headers end (`\r\n\r\n`). */
+function readHead(sock: net.Socket): Promise<string> {
+  return new Promise<string>((res, rej) => {
+    let buf = '';
+    const cleanup = () => { sock.off('data', onData); sock.off('end', onEnd); sock.off('error', onErr); };
+    const onData = (d: Buffer) => {
+      buf += d.toString('utf8');
+      if (buf.includes('\r\n\r\n')) { cleanup(); res(buf); }
+    };
+    const onEnd = () => { cleanup(); res(buf); };
+    const onErr = (err: Error) => { cleanup(); rej(err); };
+    sock.on('data', onData);
+    sock.once('end', onEnd);
+    sock.once('error', onErr);
+  });
+}
+
+test('unread request bodies dumped by Node replay identically (large, split-packet, chunked, keep-alive)', async () => {
+  let runs = 0;
+  const api = (_ctx: unknown, req: http.IncomingMessage, res: http.ServerResponse) => {
+    if (req.url === '/api/tasks') return void (async () => { for await (const _ of req) void _; res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"ok":true}'); })();
+    runs++;
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ error: 'No such task', run: runs }));
+  };
+  const srv = http.createServer(mobileHandler(api, () => {}, async () => undefined));
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const port = (srv.address() as { port: number }).port;
+  const auth = `Bearer ${mobileToken()}`;
+  const post = (p: string, body: string, key: string) =>
+    fetch(`http://127.0.0.1:${port}${p}`, { method: 'POST', body, headers: { authorization: auth, 'content-type': 'application/json', 'idempotency-key': key } });
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+  const kaPost = (p: string, body: string, key: string) =>
+    new Promise<{ status: number; replay: string | undefined }>((res, rej) => {
+      const req = http.request({ host: '127.0.0.1', port, path: p, method: 'POST', agent, headers: { authorization: auth, 'content-type': 'application/json', 'idempotency-key': key, 'content-length': Buffer.byteLength(body) } }, (r) => {
+        r.resume();
+        r.once('end', () => res({ status: r.statusCode ?? 0, replay: r.headers['idempotent-replay'] as string | undefined }));
+      });
+      req.on('error', rej);
+      req.end(body);
+    });
+  try {
+    // >64 KiB unread body on keep-alive: first dumps, second replays, third reuses the socket cleanly.
+    const big = JSON.stringify({ text: 'a'.repeat(64 * 1024) });
+    assert.equal((await kaPost('/api/tasks/missing/reply', big, 'test:unread-big')).status, 404);
+    assert.deepEqual(await kaPost('/api/tasks/missing/reply', big, 'test:unread-big'), { status: 404, replay: 'true' });
+    assert.equal((await kaPost('/api/tasks', '{"prompt":"after"}', 'test:keepalive-next')).status, 200);
+    // Split-packet unread body (Content-Length) and chunked unread body.
+    const small = JSON.stringify({ prompt: 'hello world' });
+    const hdr = (key: string, extra: string) =>
+      `POST /api/tasks/missing/reply HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\nauthorization: ${auth}\r\ncontent-type: application/json\r\nidempotency-key: ${key}\r\n${extra}\r\n\r\n`;
+    assert.match(await rawSend(port, hdr('test:unread-split', `content-length: ${Buffer.byteLength(small)}`), small), /^HTTP\/1\.1 404 /);
+    const split2 = await post('/api/tasks/missing/reply', small, 'test:unread-split');
+    assert.equal(split2.status, 404);
+    assert.equal(split2.headers.get('idempotent-replay'), 'true');
+    assert.match(await rawSend(port, hdr('test:unread-chunked', 'transfer-encoding: chunked') + '5\r\nhello\r\n', '5\r\nworld\r\n0\r\n\r\n'), /^HTTP\/1\.1 404 /);
+    const chunk2 = await post('/api/tasks/missing/reply', 'helloworld', 'test:unread-chunked');
+    assert.equal(chunk2.status, 404);
+    assert.equal(chunk2.headers.get('idempotent-replay'), 'true');
+    assert.equal(runs, 3);
+    // Real mobile.ts `!allowed` 404 path (never reads req).
+    assert.equal((await post('/api/not-allowed', big, 'test:unallowed-big')).status, 404);
+    const unallowed2 = await post('/api/not-allowed', big, 'test:unallowed-big');
+    assert.equal(unallowed2.status, 404);
+    assert.equal(unallowed2.headers.get('idempotent-replay'), 'true');
+  } finally {
+    agent.destroy();
+    srv.closeAllConnections();
+    srv.close();
+  }
+});
+
+test('stalled unread bodies, unknown-digest repeats and aborted repeats do not wait on digest timeouts', async () => {
+  let runs = 0;
+  let abortReqs = 0;
+  let waitReqs = 0;
+  let abortedRepeatWrote = false;
+  let waitRepeatWrote = false;
+  let waitRepeatResumed = false;
+  let onEnter: (() => void) | null = null;
+  let onDone: (() => void) | null = null;
+  let onWaitFirstIn: (() => void) | null = null;
+  let releaseWaitFirst: () => void = () => {};
+  let onWaitRepeatEnter: (() => void) | null = null;
+  let onWaitRepeatClose: (() => void) | null = null;
+  let onWaitRepeatDone: (() => void) | null = null;
+  const repeatEntered = new Promise<void>((r) => (onEnter = r));
+  const repeatFinished = new Promise<void>((r) => (onDone = r));
+  const waitFirstIn = new Promise<void>((r) => (onWaitFirstIn = r));
+  const waitFirstGate = new Promise<void>((r) => (releaseWaitFirst = r));
+  const waitRepeatEntered = new Promise<void>((r) => (onWaitRepeatEnter = r));
+  const waitRepeatClosed = new Promise<void>((r) => (onWaitRepeatClose = r));
+  const waitRepeatFinished = new Promise<void>((r) => (onWaitRepeatDone = r));
+  const srv = http.createServer((req, res) => {
+    tapBody(req);
+    const isAbortedRepeat = req.url === '/repeat-abort' && ++abortReqs === 2;
+    const isWaitRepeat = req.url === '/wait-abort' && ++waitReqs === 2;
+    if (isAbortedRepeat) {
+      const origEnd = res.end.bind(res);
+      res.end = ((...a: Parameters<typeof res.end>) => ((abortedRepeatWrote = true), origEnd(...a))) as typeof res.end;
+      onEnter?.();
+    }
+    if (isWaitRepeat) {
+      const origEnd = res.end.bind(res);
+      const origResume = req.resume.bind(req);
+      res.end = ((...a: Parameters<typeof res.end>) => ((waitRepeatWrote = true), origEnd(...a))) as typeof res.end;
+      req.resume = (() => ((waitRepeatResumed = true), origResume())) as typeof req.resume;
+      req.once('close', () => onWaitRepeatClose?.());
+      onWaitRepeatEnter?.();
+    }
+    void idempotent('', req, res, async () => {
+      if (req.url === '/unread-stall') { res.writeHead(404, { 'content-type': 'application/json' }); res.end(JSON.stringify({ run: ++runs })); return; }
+      for await (const _ of req) void _;
+      if (req.url === '/wait-abort') { onWaitFirstIn?.(); await waitFirstGate; }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ run: ++runs }));
+    }).finally(() => {
+      if (isAbortedRepeat) onDone?.();
+      if (isWaitRepeat) onWaitRepeatDone?.();
+    });
+  });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const port = (srv.address() as { port: number }).port;
+  const socks: net.Socket[] = [];
+  const connect = async () => {
+    const s = net.connect(port, '127.0.0.1');
+    socks.push(s);
+    await new Promise<void>((r) => s.once('connect', r));
+    return s;
+  };
+  try {
+    const [stalled1, stalled2] = await Promise.all([connect(), connect()]);
+    const stallReq = 'POST /unread-stall HTTP/1.1\r\nhost: 127.0.0.1\r\nidempotency-key: test:stalled-404\r\ncontent-length: 65536\r\n\r\n0123456789';
+    const got1 = readHead(stalled1);
+    stalled1.write(stallReq);
+    assert.match(await got1, /^HTTP\/1\.1 404 /);
+    // Repeat with a stalled body against an unknown-digest entry replays immediately (no 5 s or 30 s wait).
+    const t0 = Date.now();
+    const got2 = readHead(stalled2);
+    stalled2.write(stallReq);
+    const replayRaw = await got2;
+    assert.match(replayRaw, /^HTTP\/1\.1 404 /);
+    assert.match(replayRaw, /\r\nidempotent-replay: true\r\n/i);
+    assert.ok(Date.now() - t0 < 2000, `expected fast replay without digest wait, took ${Date.now() - t0}ms`);
+    // Aborted repeat settles immediately without writing replay data to a dead response.
+    const postAbort = (body: string) => fetch(`http://127.0.0.1:${port}/repeat-abort`, { method: 'POST', body, headers: { 'idempotency-key': 'test:abort-repeat' } });
+    assert.equal((await postAbort('{"prompt":"hi"}')).status, 200);
+    const aborter = await connect();
+    aborter.write('POST /repeat-abort HTTP/1.1\r\nhost: 127.0.0.1\r\nidempotency-key: test:abort-repeat\r\ncontent-length: 1000\r\n\r\npartial');
+    await repeatEntered;
+    const t1 = Date.now();
+    aborter.destroy();
+    await repeatFinished;
+    assert.ok(Date.now() - t1 < 2000, 'aborted repeat must settle immediately');
+    assert.equal(abortedRepeatWrote, false, 'aborted repeat must not write to a destroyed response');
+    assert.equal((await postAbort('{"prompt":"other"}')).status, 422);
+    // Repeat that disconnects while queued on an in-flight first request exits before resuming or replaying.
+    const waitFirst = fetch(`http://127.0.0.1:${port}/wait-abort`, { method: 'POST', body: '{"prompt":"wait"}', headers: { 'idempotency-key': 'test:wait-abort' } });
+    await waitFirstIn;
+    const waitAborter = await connect();
+    waitAborter.write('POST /wait-abort HTTP/1.1\r\nhost: 127.0.0.1\r\nidempotency-key: test:wait-abort\r\ncontent-length: 1000\r\n\r\npartial');
+    await waitRepeatEntered;
+    waitAborter.destroy();
+    await waitRepeatClosed;
+    const t2 = Date.now();
+    releaseWaitFirst();
+    assert.equal((await waitFirst).status, 200);
+    await waitRepeatFinished;
+    assert.ok(Date.now() - t2 < 2000, 'disconnected waiting repeat must settle immediately');
+    assert.equal(waitRepeatResumed, false, 'disconnected waiting repeat must not resume req');
+    assert.equal(waitRepeatWrote, false, 'disconnected waiting repeat must not write to a destroyed response');
+    assert.equal(runs, 3);
+  } finally {
+    releaseWaitFirst();
+    for (const s of socks) s.destroy();
+    srv.closeAllConnections();
+    srv.close();
+  }
+});
+
+test('complete large, chunked and same-packet bodies reject mismatches with 422; late-tapped streams stay unknown', async () => {
+  const l = await counting();
+  const auth = `Bearer ${mobileToken()}`;
+  try {
+    const bigA = { text: 'a'.repeat(64 * 1024) };
+    const bigB = { text: 'a'.repeat(64 * 1024 - 1) + 'b' };
+    assert.equal((await l.post(bigA, 'test:full-big')).status, 200);
+    assert.equal((await l.post(bigB, 'test:full-big')).status, 422);
+    assert.equal((await l.post(bigA, 'test:full-big')).headers.get('idempotent-replay'), 'true');
+    assert.match(await rawSend(l.port, `POST /api/tasks HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\nauthorization: ${auth}\r\ncontent-type: application/json\r\nidempotency-key: test:full-chunked\r\ntransfer-encoding: chunked\r\n\r\n9\r\n{"prompt"\r\n6\r\n:"ok"}\r\n0\r\n\r\n`), /^HTTP\/1\.1 200 /);
+    assert.equal((await l.post({ prompt: 'no' }, 'test:full-chunked')).status, 422);
+    assert.equal((await l.post({ prompt: 'ok' }, 'test:full-chunked')).headers.get('idempotent-replay'), 'true');
+    assert.equal(l.runs(), 2);
+  } finally {
+    l.close();
+  }
+  // Same-packet unread body: all declared bytes arrived before dump, so a different body still gets 422.
+  const unreadSrv = http.createServer(mobileHandler((_c, _q, res) => { res.writeHead(404, { 'content-type': 'application/json' }); res.end('{}'); }, () => {}, async () => undefined));
+  await new Promise<void>((r) => unreadSrv.listen(0, '127.0.0.1', r));
+  const port = (unreadSrv.address() as { port: number }).port;
+  try {
+    const body = JSON.stringify({ prompt: 'same-packet' });
+    const post = (b: string) => fetch(`http://127.0.0.1:${port}/api/tasks/missing/reply`, { method: 'POST', body: b, headers: { authorization: auth, 'content-type': 'application/json', 'idempotency-key': 'test:same-pkt' } });
+    assert.match(await rawSend(port, `POST /api/tasks/missing/reply HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\nauthorization: ${auth}\r\ncontent-type: application/json\r\nidempotency-key: test:same-pkt\r\ncontent-length: ${Buffer.byteLength(body)}\r\n\r\n${body}`), /^HTTP\/1\.1 404 /);
+    assert.equal((await post('{"prompt":"other"}')).status, 422);
+    assert.equal((await post(body)).headers.get('idempotent-replay'), 'true');
+  } finally {
+    unreadSrv.closeAllConnections();
+    unreadSrv.close();
+  }
+  // Pre-buffered (`readableLength > 0`), pre-read (`readableDidRead`) and pre-destroyed streams before `tapBody`.
+  const mk = (key: string) => Object.assign(new Readable({ read() {} }), { method: 'POST', url: '/api/late', headers: { 'idempotency-key': key } }) as unknown as http.IncomingMessage;
+  for (const [key, prep] of [
+    ['test:prebuffered', (q: http.IncomingMessage) => q.push(Buffer.from('already-'))],
+    ['test:preread', (q: http.IncomingMessage) => { q.push(Buffer.from('already-')); q.read(); }],
+  ] as const) {
+    const [req1, req2] = [mk(key), mk(key)];
+    prep(req1);
+    tapBody(req1);
+    req1.push(Buffer.from('seen'));
+    req1.push(null);
+    const [r1, r2] = [new http.ServerResponse({ method: 'POST' } as http.IncomingMessage), new http.ServerResponse({ method: 'POST' } as http.IncomingMessage)];
+    await idempotent('', req1, r1, () => { r1.statusCode = 200; r1.end('{"ok":true}'); });
+    tapBody(req2);
+    req2.push(Buffer.from('already-seen'));
+    req2.push(null);
+    await idempotent('', req2, r2, () => assert.fail('must replay'));
+    assert.equal(r2.statusCode, 200, key);
+  }
+  const dead = mk('test:predestroyed');
+  const closed = new Promise<void>((r) => dead.once('close', r));
+  dead.destroy();
+  await closed;
+  const tDead = Date.now();
+  const rDead = new http.ServerResponse({ method: 'POST' } as http.IncomingMessage);
+  await idempotent('', dead, rDead, () => { rDead.statusCode = 400; rDead.end('{}'); });
+  assert.ok(Date.now() - tDead < 2000, `pre-destroyed stream must settle immediately, took ${Date.now() - tDead}ms`);
 });

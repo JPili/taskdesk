@@ -76,6 +76,16 @@ export function resetIdempotency() {
 // through), so neither the handler nor the repeat check has to buffer it.
 const digests = new WeakMap<http.IncomingMessage, Promise<string>>();
 
+type TapReq = http.IncomingMessage & { _dumped?: boolean; _dump?: () => void };
+
+function expectedLength(req: http.IncomingMessage): number | null {
+  if (req.headers?.['transfer-encoding']) return null;
+  const raw = req.headers?.['content-length'];
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw.trim())) return null;
+  const n = Number(raw.trim());
+  return Number.isSafeInteger(n) ? n : null;
+}
+
 /**
  * Starts hashing the request's body. Call it synchronously in the request listener, before anything awaits (later,
  * part of the body may already be buffered unseen); `idempotent` calls it too, as a no-op when it ran already.
@@ -83,23 +93,55 @@ const digests = new WeakMap<http.IncomingMessage, Promise<string>>();
 export function tapBody(req: http.IncomingMessage) {
   if (digests.has(req)) return;
   const hash = crypto.createHash('sha256');
+  let settled = false;
   let done: (d: string) => void = () => {};
+  const finish = (d: string) => {
+    if (settled) return;
+    settled = true;
+    done(d);
+  };
   digests.set(req, new Promise((r) => (done = r)));
-  // Too late to see the body: unknown ("" never compares).
-  if (req.readableEnded || req.complete || typeof req.push !== 'function') return void done('');
+  const r = req as TapReq;
+  // Too late to see the whole body (or already closed/dumped): unknown ("" never compares).
+  if (req.readableEnded || req.complete || req.readableLength > 0 || req.readableDidRead || req.destroyed || r.aborted || req.readableAborted || r._dumped || typeof req.push !== 'function') {
+    return void finish('');
+  }
+  const expected = expectedLength(req);
+  let seen = 0;
+  // When a handler answers without reading the whole body, Node's `_dump()` tells the HTTP parser to drop unread
+  // chunks without pushing them, then still calls `push(null)`. Only a complete body may become a digest, else a
+  // repeat of the same request would falsely get 422.
+  if (typeof r._dump === 'function') {
+    const dump = r._dump.bind(r);
+    r._dump = () => {
+      if (!settled && !r.complete && (expected === null || seen !== expected)) finish('');
+      return dump();
+    };
+  }
   const push = req.push.bind(req);
   req.push = ((chunk: unknown, enc?: BufferEncoding) => {
-    if (chunk === null) done(hash.digest('hex'));
-    else if (chunk !== undefined) hash.update(chunk instanceof Uint8Array ? chunk : Buffer.from(String(chunk), enc));
+    if (chunk === null) {
+      if (!settled) {
+        const incomplete = r.aborted || r.readableAborted || (expected !== null ? seen !== expected : !!r._dumped);
+        finish(incomplete ? '' : hash.digest('hex'));
+      }
+    } else if (!settled && chunk !== undefined) {
+      const buf = chunk instanceof Uint8Array ? chunk : Buffer.from(String(chunk), enc);
+      seen += buf.length;
+      hash.update(buf);
+    }
     return push(chunk, enc);
   }) as typeof req.push;
+  req.once?.('aborted', () => finish(''));
+  req.once?.('close', () => finish(''));
 }
 
 /** The body's hash once it all came in (undefined when it does not within `ms`). */
 function digestOf(req: http.IncomingMessage, ms: number): Promise<string | undefined> {
   const d = digests.get(req);
   if (!d) return Promise.resolve(undefined);
-  return Promise.race([d, new Promise<undefined>((r) => setTimeout(() => r(undefined), ms).unref())]);
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([d, new Promise<undefined>((r) => (timer = setTimeout(() => r(undefined), ms)).unref())]).finally(() => clearTimeout(timer));
 }
 
 /**
@@ -133,13 +175,17 @@ export async function idempotent(who: string, req: http.IncomingMessage, res: ht
       await have.waiting;
       continue;
     }
-    // A repeat runs no handler: read its body to compare it.
-    req.resume?.();
-    const body = await digestOf(req, 30_000);
-    if (have.body && body && body !== have.body) {
-      res.writeHead(422, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ error: 'This Idempotency-Key was used for another request.' }));
-      return;
+    if (responseGone(res)) return;
+    if (have.body) {
+      // A repeat runs no handler: read its body to compare it.
+      req.resume?.();
+      const body = await digestOf(req, 30_000);
+      if (responseGone(res)) return;
+      if (body && body !== have.body) {
+        res.writeHead(422, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'This Idempotency-Key was used for another request.' }));
+        return;
+      }
     }
     return replay(res, have.answer);
   }
@@ -166,6 +212,10 @@ export async function idempotent(who: string, req: http.IncomingMessage, res: ht
     kept.delete(id);
   }
   done(entry.answer ?? null);
+}
+
+function responseGone(res: http.ServerResponse): boolean {
+  return res.destroyed || res.writableEnded || Boolean(res.socket?.destroyed);
 }
 
 function replay(res: http.ServerResponse, a: Answer) {
