@@ -102,7 +102,8 @@ export function decodeWords(v) {
     .replace(/\0(\d+)\0/g, (_m, i) => words[Number(i)])
 }
 
-const header = (p, name) => decodeWords(p?.headers?.find(h => h.name.toLowerCase() === name.toLowerCase())?.value ?? '')
+const rawHeader = (p, name) => p?.headers?.find(h => h.name.toLowerCase() === name.toLowerCase())?.value ?? ''
+const header = (p, name) => decodeWords(rawHeader(p, name))
 
 /** "Jane Weber <jane@example.com>" → { name: "Jane Weber", email: "jane@example.com" }. */
 export function parseAddress(v) {
@@ -200,16 +201,16 @@ export function gmailThread(th, me, { any = false } = {}) {
   if (!msgs.length) return null
   // `any`: a thread the person opened from a search of the whole mailbox (fetchThread), also when it is not in the inbox.
   if (!any && !msgs.some(m => (m.labelIds ?? []).includes('INBOX'))) return null
-  const mine = m => (m.labelIds ?? []).includes('SENT') || parseAddress(header(m.payload, 'From')).email === me
+  const mine = m => (m.labelIds ?? []).includes('SENT') || parseAddress(addressHeader(m.payload, 'From')).email === me
   // The Inbox mirrors the Gmail inbox: also a thread the person wrote last (`mine`: it waits on the others), and the
   // Promotions and Social tabs (automatic mail, sorted like any other).
   const others = [...msgs].reverse().find(m => !mine(m))
   const last = others ?? msgs.at(-1)
   const labels = last.labelIds ?? []
-  const from = parseAddress(header(last.payload, 'From'))
+  const from = parseAddress(addressHeader(last.payload, 'From'))
   const auto = !!others && (labels.some(l => AUTO_LABELS.includes(l) || SKIP.includes(l)) || isAutoAddress(from.email) || !!header(last.payload, 'List-Unsubscribe'))
   const messages = msgs.map(m => {
-    const f = parseAddress(header(m.payload, 'From'))
+    const f = parseAddress(addressHeader(m.payload, 'From'))
     return {
       id: m.id,
       from: f.name || f.email,
@@ -218,7 +219,7 @@ export function gmailThread(th, me, { any = false } = {}) {
       fromMe: mine(m),
       at: Number(m.internalDate) || Date.now(),
       text: clip(stripQuoted(bodyOf(m.payload)) || tidyText(decodeEntities(m.snippet ?? ''))),
-      to: header(m.payload, 'To').slice(0, 400) || undefined,
+      to: addressHeader(m.payload, 'To').slice(0, 400) || undefined,
       // Attachment names (the Inbox's search: has:attachment), only when there are some.
       ...(() => {
         const files = mailParts(m.payload).files.map(f => String(f.name).slice(0, 200)).slice(0, 20)
@@ -226,7 +227,7 @@ export function gmailThread(th, me, { any = false } = {}) {
       })(),
     }
   })
-  const people = [...new Set(msgs.filter(m => !mine(m)).map(m => parseAddress(header(m.payload, 'From')).name))].slice(0, 10)
+  const people = [...new Set(msgs.filter(m => !mine(m)).map(m => parseAddress(addressHeader(m.payload, 'From')).name))].slice(0, 10)
   return {
     ext: th.id,
     subject: header(msgs[0].payload, 'Subject') || '(no subject)',
@@ -753,13 +754,26 @@ export async function readable({ fetcher = fetch, dir = CONFIG_DIR } = {}) {
 
 // ---- sending (the person's Send: exactly the approved text, in the same conversation) ----
 
-/** "A <a@x>, \"B, C\" <b@x>" → its addresses, commas inside quotes kept. */
+const ENC_WORD = /=\?[^?\s]+\?[bq]\?[^?<>\r\n]*\?=/iy
+
+/** "A <a@x>, \"B, C\" <b@x>" → its addresses, commas inside quotes or RFC 2047 encoded-words kept. */
 export function splitAddresses(v) {
+  const s = String(v ?? '')
   const out = []
   let cur = ''
   let quoted = false
-  for (const ch of String(v ?? '')) {
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i]
     if (ch === '"') quoted = !quoted
+    else if (!quoted && ch === '=' && s[i + 1] === '?') {
+      ENC_WORD.lastIndex = i
+      const m = ENC_WORD.exec(s)
+      if (m) {
+        cur += m[0]
+        i += m[0].length - 1
+        continue
+      }
+    }
     if (ch === ',' && !quoted) {
       if (cur.trim()) out.push(cur.trim())
       cur = ''
@@ -773,11 +787,35 @@ export function splitAddresses(v) {
 const mimeWord = s => (/^[\x20-\x7e]*$/.test(s) ? s : `=?UTF-8?B?${Buffer.from(s, 'utf8').toString('base64')}?=`)
 const noBreaks = s => String(s ?? '').replace(/[\r\n]+/g, ' ').trim()
 
+/** Decodes RFC 2047 words in an address header after splitting recipients, quoting decoded names with list specials
+ *  so commas inside an encoded name ("Last, First") stay one recipient. Non-encoded headers stay as they came. */
+function addressHeader(p, name) {
+  const raw = rawHeader(p, name)
+  if (!raw.includes('=?')) return raw
+  return splitAddresses(raw)
+    .map(a => {
+      if (!a.includes('=?')) return a
+      const m = a.match(/^\s*([\s\S]*?)\s*<([^<>]+)>\s*$/)
+      if (!m) return decodeWords(a)
+      const rawName = m[1].startsWith('"') && m[1].endsWith('"') && m[1].length >= 2 ? m[1].slice(1, -1) : m[1]
+      const decoded = noBreaks(decodeWords(rawName))
+      const addr = noBreaks(m[2])
+      if (!decoded) return `<${addr}>`
+      if (/[",;:<>@]/.test(decoded)) {
+        const clean = decoded.replace(/"/g, '').replace(/[\s\\]+$/, '').trim()
+        return clean ? `"${clean}" <${addr}>` : `<${addr}>`
+      }
+      return `${decoded} <${addr}>`
+    })
+    .join(', ')
+}
+
 /** Gmail's plain-text "Forwarded message" block of one message (headers + body), as Gmail writes it. Pure. */
 export function forwardBlock(m) {
   const h = n => noBreaks(header(m?.payload, n))
-  const lines = ['---------- Forwarded message ---------', `From: ${h('From')}`, `Date: ${h('Date')}`, `Subject: ${h('Subject')}`, `To: ${h('To')}`]
-  if (h('Cc')) lines.push(`Cc: ${h('Cc')}`)
+  const ah = n => noBreaks(addressHeader(m?.payload, n))
+  const lines = ['---------- Forwarded message ---------', `From: ${ah('From')}`, `Date: ${h('Date')}`, `Subject: ${h('Subject')}`, `To: ${ah('To')}`]
+  if (ah('Cc')) lines.push(`Cc: ${ah('Cc')}`)
   return `${lines.join('\n')}\n\n${bodyOf(m?.payload) || tidyText(decodeEntities(m?.snippet ?? ''))}`
 }
 
@@ -791,7 +829,7 @@ export function forwardBlock(m) {
 /** The message a reply or forward is about: `msg` when it is in the thread, else the newest from someone else. Pure. */
 export function pickMessage(th, me, msg) {
   const msgs = th?.messages ?? []
-  const mine = m => (m.labelIds ?? []).includes('SENT') || parseAddress(header(m.payload, 'From')).email === me
+  const mine = m => (m.labelIds ?? []).includes('SENT') || parseAddress(addressHeader(m.payload, 'From')).email === me
   return (msg && msgs.find(m => m.id === msg)) || [...msgs].reverse().find(m => !mine(m)) || msgs.at(-1)
 }
 
@@ -813,14 +851,15 @@ export function gmailReply(th, me, text, to, opts = {}) {
   const mode = opts.mode === 'reply' || opts.mode === 'forward' ? opts.mode : 'all'
   const last = pickMessage(th, me, opts.msg)
   const h = n => noBreaks(header(last.payload, n))
+  const ah = n => noBreaks(addressHeader(last.payload, n))
   const key = a => parseAddress(a).email
   const typedCc = opts.cc ? splitAddresses(noBreaks(opts.cc)).filter(a => key(a) && key(a).includes('@')) : null
   // Reply to all, never to the person themselves (their own newest message: its recipients again, as Gmail does).
-  let primary = (to ? splitAddresses(noBreaks(to)) : mode === 'forward' ? [] : splitAddresses(h('Reply-To') || h('From'))).filter(a => key(a) && key(a) !== me)
-  if (!primary.length && !to && mode !== 'forward') primary = splitAddresses(h('To')).filter(a => key(a) && key(a) !== me)
+  let primary = (to ? splitAddresses(noBreaks(to)) : mode === 'forward' ? [] : splitAddresses(ah('Reply-To') || ah('From'))).filter(a => key(a) && key(a) !== me)
+  if (!primary.length && !to && mode !== 'forward') primary = splitAddresses(ah('To')).filter(a => key(a) && key(a) !== me)
   const seen = new Set([me, ...primary.map(key)])
   const cc = []
-  for (const a of typedCc ?? (to || mode !== 'all' ? [] : [...splitAddresses(h('To')), ...splitAddresses(h('Cc'))])) {
+  for (const a of typedCc ?? (to || mode !== 'all' ? [] : [...splitAddresses(ah('To')), ...splitAddresses(ah('Cc'))])) {
     const k = key(a)
     if (!k || seen.has(k)) continue
     seen.add(k)
@@ -1157,9 +1196,9 @@ export async function readMail(a, { fetcher = fetch, dir = CONFIG_DIR } = {}) {
         id: m.id,
         html: html ?? undefined,
         text: html ? undefined : clip(tidyText(parts.text ?? '')) || undefined,
-        from: header(m.payload, 'From').slice(0, 400),
-        to: header(m.payload, 'To').slice(0, 2000) || undefined,
-        cc: header(m.payload, 'Cc').slice(0, 2000) || undefined,
+        from: addressHeader(m.payload, 'From').slice(0, 400),
+        to: addressHeader(m.payload, 'To').slice(0, 2000) || undefined,
+        cc: addressHeader(m.payload, 'Cc').slice(0, 2000) || undefined,
         files: parts.files.slice(0, 30).map(f => ({ name: f.name, size: f.size, mime: f.mime })),
       })
     }
@@ -1231,8 +1270,8 @@ export function gmailHit(th, me) {
   if (!msgs.length) return null
   const last = msgs.at(-1)
   const labels = new Set(msgs.flatMap(m => m.labelIds ?? []))
-  const people = [...new Set(msgs.map(m => parseAddress(header(m.payload, 'From'))).filter(f => f.email !== me).map(f => f.name || f.email))].slice(0, 5)
-  const from = parseAddress(header(last.payload, 'From'))
+  const people = [...new Set(msgs.map(m => parseAddress(addressHeader(m.payload, 'From'))).filter(f => f.email !== me).map(f => f.name || f.email))].slice(0, 5)
+  const from = parseAddress(addressHeader(last.payload, 'From'))
   return {
     ext: th.id,
     subject: header(msgs[0].payload, 'Subject') || '(no subject)',

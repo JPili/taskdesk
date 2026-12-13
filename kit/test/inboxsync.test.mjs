@@ -320,6 +320,38 @@ test('gmailReply modes: Reply only to the sender, Forward with its block, typed 
   assert.match(body(fwd), /Erste Mail$/)
 })
 
+test('RFC 2047 commas inside display names stay one recipient in replies, threads, forwards and readMail', async () => {
+  const h = (name, value) => ({ name, value })
+  const headers = [
+    h('From', '=?UTF-8?Q?M=C3=BCller=2C?=\r\n =?UTF-8?Q?_J=C3=BCrgen?= <juergen@example.com>'),
+    h('To', 'me@example.com, =?UTF-8?B?V2ViZXIsIEphbmU=?= <jane@example.com>, =?UTF-8?Q?J=C3=BCrgen_M=C3=BCller?= <j@example.com>'),
+    h('Cc', '=?UTF-8?Q?B=C3=B6hm,_Anna?= <anna@example.com>, "=?UTF-8?B?TcO8bGxlciwgSsO8cmdlbg==?=" <juergen@example.com>'),
+    h('Subject', 'Vertrag'),
+    h('Date', 'Mon, 1 Dec 2026 10:00:00 +0100'),
+  ]
+  const th = { id: 't-enc', messages: [{ id: 'm1', labelIds: ['INBOX'], internalDate: '1700000000000', payload: { mimeType: 'text/plain', body: { data: enc('Hallo') }, headers } }] }
+  const r = s.gmailReply(th, 'me@example.com', 'Passt')
+  assert.deepEqual(r.to, ['"Müller, Jürgen" <juergen@example.com>'])
+  assert.deepEqual(r.cc, ['"Weber, Jane" <jane@example.com>', 'Jürgen Müller <j@example.com>', '"Böhm, Anna" <anna@example.com>'])
+  const t = s.gmailThread(th, 'me@example.com')
+  assert.deepEqual(t.people, ['Müller, Jürgen'])
+  assert.equal(t.messages[0].to, 'me@example.com, "Weber, Jane" <jane@example.com>, Jürgen Müller <j@example.com>')
+  assert.equal(s.gmailHit(th, 'me@example.com').from, 'Müller, Jürgen')
+  const fwd = s.forwardBlock(th.messages[0])
+  assert.match(fwd, /^From: "Müller, Jürgen" <juergen@example\.com>$/m)
+  assert.match(fwd, /^To: me@example\.com, "Weber, Jane" <jane@example\.com>, Jürgen Müller <j@example\.com>$/m)
+  assert.match(fwd, /^Cc: "Böhm, Anna" <anna@example\.com>, "Müller, Jürgen" <juergen@example\.com>$/m)
+  const src = gmailSetup()
+  const fetcher = async url => (new URL(url).pathname.endsWith('/threads/t-enc') ? new Response(JSON.stringify(th), { status: 200 }) : new Response('{}', { status: 404 }))
+  const res = await s.readMail({ channel: 'email', connector: src.connector, account: src.account, ext: 't-enc' }, { fetcher, dir })
+  assert.deepEqual([res.ok, res.messages[0].from, res.messages[0].to, res.messages[0].cc], [
+    true,
+    '"Müller, Jürgen" <juergen@example.com>',
+    'me@example.com, "Weber, Jane" <jane@example.com>, Jürgen Müller <j@example.com>',
+    '"Böhm, Anna" <anna@example.com>, "Müller, Jürgen" <juergen@example.com>',
+  ])
+})
+
 test('mailParts: HTML, plain text, attachments and inline images apart', () => {
   const b = t => Buffer.from(t, 'utf8').toString('base64url')
   const p = s.mailParts({ mimeType: 'multipart/mixed', parts: [
